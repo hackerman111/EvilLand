@@ -37,6 +37,7 @@ class CWLDataOfferResource : public IDataOffer {
     ~CWLDataOfferResource();
 
     bool                             good();
+    wl_client*                       client();
     void                             sendData();
 
     virtual eDataSourceType          type();
@@ -115,10 +116,13 @@ class CWLDataDeviceResource : public IDataDevice {
     WP<CWLDataDeviceResource>         m_self;
 
   private:
-    SP<CWlDataDevice>      m_resource;
-    wl_client*             m_client = nullptr;
+    SP<CWlDataDevice>        m_resource;
+    wl_client*               m_client = nullptr;
 
-    WP<CWLSurfaceResource> m_entered;
+    WP<CWLSurfaceResource>   m_entered;
+    WP<IDataSource>          m_lastSentSelection;
+    WP<CWLDataOfferResource> m_lastSentOffer;
+    bool                     m_hasSentSelection = false;
 
     friend class CWLDataDeviceProtocol;
 };

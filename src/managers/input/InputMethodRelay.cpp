@@ -1,5 +1,6 @@
 #include "InputMethodRelay.hpp"
 #include "../../desktop/state/FocusState.hpp"
+#include "../../managers/SeatManager.hpp"
 #include "../../event/EventBus.hpp"
 #include "../../protocols/TextInputV3.hpp"
 #include "../../protocols/TextInputV1.hpp"
@@ -71,16 +72,17 @@ void CInputMethodRelay::removePopup(CInputPopup* pPopup) {
 }
 
 CTextInput* CInputMethodRelay::getFocusedTextInput() {
-    if (!Desktop::focusState()->surface())
+    const auto FOCUS = g_pSeatManager && g_pSeatManager->m_state.keyboardFocus ? g_pSeatManager->m_state.keyboardFocus.lock() : Desktop::focusState()->surface();
+    if (!FOCUS)
         return nullptr;
 
     for (auto const& ti : m_textInputs) {
-        if (ti->focusedSurface() == Desktop::focusState()->surface() && ti->isEnabled())
+        if (ti->focusedSurface() == FOCUS && ti->isEnabled())
             return ti.get();
     }
 
     for (auto const& ti : m_textInputs) {
-        if (ti->focusedSurface() == Desktop::focusState()->surface())
+        if (ti->focusedSurface() == FOCUS)
             return ti.get();
     }
 
@@ -134,13 +136,21 @@ void CInputMethodRelay::onKeyboardFocus(SP<CWLSurfaceResource> pSurface) {
     if (m_inputMethod.expired())
         return;
 
-    if (pSurface == m_lastKbFocus)
+    const auto PRESERVED = Desktop::focusState()->preservedSurface();
+    if (pSurface == m_lastKbFocus && PRESERVED == m_lastPreservedKbFocus)
         return;
 
-    m_lastKbFocus = pSurface;
+    m_lastKbFocus          = pSurface;
+    m_lastPreservedKbFocus = PRESERVED;
 
     for (auto const& ti : m_textInputs) {
         if (!ti->focusedSurface())
+            continue;
+
+        if (PRESERVED && ti->focusedSurface() == PRESERVED)
+            continue;
+
+        if (pSurface && ti->focusedSurface() == pSurface)
             continue;
 
         ti->leave();
@@ -154,6 +164,9 @@ void CInputMethodRelay::onKeyboardFocus(SP<CWLSurfaceResource> pSurface) {
             continue;
 
         if (ti->client() != pSurface->client())
+            continue;
+
+        if (ti->focusedSurface() == pSurface)
             continue;
 
         ti->enter(pSurface);

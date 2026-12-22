@@ -138,10 +138,12 @@ CWLPointerResource::CWLPointerResource(SP<CWlPointer> resource_, SP<CWLSeatResou
         g_pSeatManager->onSetCursor(m_owner.lock(), serial, surfResource, {hotX, hotY});
     });
 
-    auto surface = g_pSeatManager->m_state.pointerFocus.lock();
+    const auto FOCUS     = g_pSeatManager->m_state.pointerFocus.lock();
+    const auto PRESERVED = g_pSeatManager->preservedPointerFocus();
+    const auto SURFACE   = FOCUS && FOCUS->client() == m_resource->client() ? FOCUS : PRESERVED;
 
-    if (surface && surface->client() == m_resource->client())
-        sendEnter(surface, {-1, -1});
+    if (SURFACE && SURFACE->client() == m_resource->client())
+        sendEnter(SURFACE, {-1, -1});
 }
 
 CWLPointerResource::~CWLPointerResource() {
@@ -192,17 +194,30 @@ void CWLPointerResource::sendLeave() {
 
     // release all buttons unless we have a dnd going on in which case
     // the events shall be lost.
-    if (!PROTO::data->dndActive()) {
-        for (auto const& b : m_pressedButtons) {
-            sendButton(Time::millis(Time::steadyNow()), b, WL_POINTER_BUTTON_STATE_RELEASED);
-        }
-    }
+    if (!PROTO::data->dndActive())
+        releasePressedButtons();
 
     m_pressedButtons.clear();
 
     m_resource->sendLeave(g_pSeatManager->nextSerial(m_owner.lock()), m_currentSurface->getResource().get());
     m_currentSurface.reset();
     m_listeners.destroySurface.reset();
+}
+
+SP<CWLSurfaceResource> CWLPointerResource::focusedSurface() {
+    return m_currentSurface.lock();
+}
+
+bool CWLPointerResource::releasePressedButtons() {
+    if (m_pressedButtons.empty())
+        return false;
+
+    const auto BUTTONS = m_pressedButtons;
+    for (const auto BUTTON : BUTTONS) {
+        sendButton(sc<uint32_t>(Time::millis(Time::steadyNow())), BUTTON, WL_POINTER_BUTTON_STATE_RELEASED);
+    }
+
+    return true;
 }
 
 void CWLPointerResource::sendMotion(uint32_t timeMs, const Vector2D& local) {
@@ -426,6 +441,7 @@ void CWLKeyboardResource::sendLeave() {
     m_resource->sendLeave(g_pSeatManager->nextSerial(m_owner.lock()), m_currentSurface->getResource().get());
     m_currentSurface.reset();
     m_pressedKeys.clear();
+    m_hasSentMods = false;
     m_listeners.destroySurface.reset();
 }
 
@@ -469,7 +485,20 @@ void CWLKeyboardResource::sendMods(uint32_t depressed, uint32_t latched, uint32_
     if (!(PROTO::seat->m_currentCaps & eHIDCapabilityType::HID_INPUT_CAPABILITY_KEYBOARD))
         return;
 
+    m_lastDepressed = depressed;
+    m_lastLatched   = latched;
+    m_lastLocked    = locked;
+    m_lastGroup     = group;
+    m_hasSentMods   = true;
+
     m_resource->sendModifiers(g_pSeatManager->nextSerial(m_owner.lock()), depressed, latched, locked, group);
+}
+
+void CWLKeyboardResource::sendModsIfChanged(uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
+    if (m_hasSentMods && depressed == m_lastDepressed && latched == m_lastLatched && locked == m_lastLocked && group == m_lastGroup)
+        return;
+
+    sendMods(depressed, latched, locked, group);
 }
 
 void CWLKeyboardResource::repeatInfo(uint32_t rate, uint32_t delayMs) {

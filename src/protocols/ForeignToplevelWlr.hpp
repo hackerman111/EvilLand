@@ -22,6 +22,7 @@ class CForeignToplevelHandleWlr {
     void                             sendState();
 
     friend class CForeignToplevelWlrManager;
+    friend class CForeignToplevelWlrProtocol;
 };
 
 class CForeignToplevelWlrManager {
@@ -46,6 +47,8 @@ class CForeignToplevelWlrManager {
     SP<CForeignToplevelHandleWlr>              handleForWindow(PHLWINDOW pWindow);
 
     std::vector<WP<CForeignToplevelHandleWlr>> m_handles;
+
+    friend class CForeignToplevelWlrProtocol;
 };
 
 class CForeignToplevelWlrProtocol : public IWaylandProtocol {
@@ -55,6 +58,7 @@ class CForeignToplevelWlrProtocol : public IWaylandProtocol {
     virtual void bindManager(wl_client* client, void* data, uint32_t ver, uint32_t id);
 
     PHLWINDOW    windowFromHandleResource(wl_resource* res);
+    void         updateWindow(PHLWINDOW pWindow);
 
   private:
     void onManagerResourceDestroy(CForeignToplevelWlrManager* mgr);

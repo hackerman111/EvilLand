@@ -646,6 +646,14 @@ void CInputManager::mouseMoveUnified(uint32_t time, bool refocus, bool mouse, st
         return;
     }
 
+    const bool BLOCK_PUBLIC_CURSOR = pFoundWindow && pFoundWindow->m_ruleApplicator->hideFromScreenShare().valueOrDefault();
+    if (BLOCK_PUBLIC_CURSOR)
+        Pointer::mgr()->setPublicCursorUpdatesBlocked(true);
+    Hyprutils::Utils::CScopeGuard unblockPublicCursor([BLOCK_PUBLIC_CURSOR] {
+        if (BLOCK_PUBLIC_CURSOR)
+            Pointer::mgr()->setPublicCursorUpdatesBlocked(false);
+    });
+
     if (pFoundWindow && foundSurface == pFoundWindow->wlSurface()->resource() && !m_cursorImageOverridden) {
         const auto BOX = pFoundWindow->getWindowMainSurfaceBox();
         if (VECNOTINRECT(mouseCoords, BOX.x, BOX.y, BOX.x + BOX.width, BOX.y + BOX.height))
@@ -1162,8 +1170,10 @@ void CInputManager::setupKeyboard(SP<IKeyboard> keeb) {
 
         onKeyboardKey(event, PKEEB);
 
-        if (PKEEB->m_enabled)
-            PROTO::idle->onActivity();
+        if (PKEEB->m_enabled) {
+            const auto PRESERVED = Desktop::focusState()->preservedSurface();
+            PROTO::idle->onActivity(PRESERVED ? PRESERVED->client() : nullptr);
+        }
 
         if (PKEEB->m_enabled && *PDPMS && !g_pCompositor->m_dpmsStateOn) // NOLINTNEXTLINE
             Config::Actions::dpms(Config::Actions::TOGGLE_ACTION_ENABLE, std::nullopt);
@@ -1174,8 +1184,10 @@ void CInputManager::setupKeyboard(SP<IKeyboard> keeb) {
 
         onKeyboardMod(PKEEB);
 
-        if (PKEEB->m_enabled)
-            PROTO::idle->onActivity();
+        if (PKEEB->m_enabled) {
+            const auto PRESERVED = Desktop::focusState()->preservedSurface();
+            PROTO::idle->onActivity(PRESERVED ? PRESERVED->client() : nullptr);
+        }
 
         if (PKEEB->m_enabled && *PDPMS && !g_pCompositor->m_dpmsStateOn) // NOLINTNEXTLINE
             Config::Actions::dpms(Config::Actions::TOGGLE_ACTION_ENABLE, std::nullopt);

@@ -96,6 +96,7 @@ void CFocusState::releasePreservedFocus(PHLWINDOW nextWindow) {
 void CFocusState::refreshPreservedFocus() {
     refreshFocusGuard();
     refreshScreenShareFocus();
+    g_pSeatManager->refreshPreservedPointerFocus();
 
     if (const auto GUARD = guardedWindow(); GUARD && !allowsGuardedFocus(m_focusWindow.lock())) {
         fullWindowFocus(GUARD, FOCUS_REASON_OTHER);
@@ -107,6 +108,7 @@ void CFocusState::refreshPreservedFocus() {
 
     releasePreservedFocus();
     g_pSeatManager->setKeyboardFocus(g_pSeatManager->m_state.keyboardFocus.lock());
+    Event::bus()->m_events.input.keyboard.focus.emit(g_pSeatManager->m_state.keyboardFocus.lock());
 }
 
 void CFocusState::publishWindowFocus(eFocusReason reason) {
@@ -286,7 +288,12 @@ void CFocusState::rawWindowFocus(PHLWINDOW pWindow, eFocusReason reason, SP<CWLS
     if (pWindow)
         g_layoutManager->bringTargetToTop(pWindow->windowTarget());
 
-    g_pInputManager->unconstrainMouse();
+    const auto PREV_WINDOW  = m_preservedFocusWindow ? m_preservedFocusWindow.lock() : m_focusWindow.lock();
+    const auto PREV_SURFACE = m_preservedFocusSurface ? m_preservedFocusSurface.lock() : g_pSeatManager->m_state.keyboardFocus.lock();
+    const bool PRESERVING   = canPreserveFocus(pWindow, PREV_WINDOW, PREV_SURFACE) || (m_preservedFocusWindow && pWindow == m_preservedFocusWindow.lock());
+
+    if (!PRESERVING)
+        g_pInputManager->unconstrainMouse();
 
     if (!pWindow || !validMapped(pWindow)) {
 

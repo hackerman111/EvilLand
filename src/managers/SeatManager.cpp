@@ -5,15 +5,19 @@
 #include "../protocols/ExtDataDevice.hpp"
 #include "../protocols/PrimarySelection.hpp"
 #include "../protocols/core/Compositor.hpp"
+#include "../protocols/core/Subcompositor.hpp"
 #include "../protocols/LayerShell.hpp"
 #include "../protocols/InputCapture.hpp"
 #include "../protocols/PointerConstraints.hpp"
 #include "../Compositor.hpp"
 #include "../desktop/state/FocusState.hpp"
 #include "../desktop/view/window/Window.hpp"
+#include "../desktop/view/Popup.hpp"
 #include "../devices/IKeyboard.hpp"
 #include "../desktop/view/LayerSurface.hpp"
 #include "../managers/input/InputManager.hpp"
+#include "../pointer/PointerManager.hpp"
+#include "../render/ScreenShare.hpp"
 #include "../state/MonitorState.hpp"
 #include "devices/IHID.hpp"
 #include "wlr-layer-shell-unstable-v1.hpp"
@@ -31,6 +35,47 @@ static bool surfaceInTree(SP<CWLSurfaceResource> root, SP<CWLSurfaceResource> su
         return true;
 
     return !!root->findFirstPreorder([surface](SP<CWLSurfaceResource> candidate) { return candidate == surface; });
+}
+
+static PHLWINDOW windowForSurface(SP<CWLSurfaceResource> surface) {
+    if (!surface)
+        return nullptr;
+
+    while (surface && surface->m_role && surface->m_role->role() == SURFACE_ROLE_SUBSURFACE) {
+        const auto ROLE = dynamicPointerCast<CSubsurfaceRole>(surface->m_role);
+        surface         = ROLE && ROLE->m_subsurface ? ROLE->m_subsurface->m_parent.lock() : nullptr;
+    }
+
+    const auto SURFACE = Desktop::View::CWLSurface::fromResource(surface);
+    const auto VIEW    = SURFACE ? SURFACE->view() : nullptr;
+    if (!VIEW)
+        return nullptr;
+
+    if (const auto WINDOW = Desktop::View::CWindow::fromView(VIEW); WINDOW)
+        return WINDOW;
+
+    if (const auto POPUP = Desktop::View::CPopup::fromView(VIEW); POPUP)
+        return POPUP->windowOwner();
+
+    return nullptr;
+}
+
+static bool canPreservePointerFocus(SP<CWLSurfaceResource> target, SP<CWLSurfaceResource> previous) {
+    if (!target || !previous || target == previous || target->client() == previous->client())
+        return false;
+
+    if (g_pSessionLockManager->isSessionLocked() || (PROTO::data && PROTO::data->dndActive()) || (g_pSeatManager->m_seatGrab && g_pSeatManager->m_seatGrab->m_pointer))
+        return false;
+
+    const auto TARGET_WINDOW   = windowForSurface(target);
+    const auto PREVIOUS_WINDOW = windowForSurface(previous);
+    if (!validMapped(TARGET_WINDOW) || !validMapped(PREVIOUS_WINDOW) || TARGET_WINDOW == PREVIOUS_WINDOW)
+        return false;
+
+    if (TARGET_WINDOW->backend().isX11() || PREVIOUS_WINDOW->backend().isX11() || PREVIOUS_WINDOW->isHidden() || !PREVIOUS_WINDOW->m_workspace)
+        return false;
+
+    return TARGET_WINDOW->m_ruleApplicator->hideFromScreenShare().valueOrDefault() && TARGET_WINDOW->m_ruleApplicator->preservePreviousFocus().valueOrDefault();
 }
 
 void CKeyboardEventHandlerStack::push(WP<IKeyboardEventHandler> handler) {
@@ -245,8 +290,9 @@ void CSeatManager::setKeyboardFocus(SP<CWLSurfaceResource> surf) {
             return;
     }
 
-    auto       preserved = Desktop::focusState()->preservedSurface();
-    const auto WINDOW    = Desktop::focusState()->inputWindow();
+    const auto OLD_PRESERVED = m_preservedKeyboardFocus.lock();
+    auto       preserved     = Desktop::focusState()->preservedSurface();
+    const auto WINDOW        = Desktop::focusState()->inputWindow();
     if (preserved &&
         (!surf || !validMapped(WINDOW) || surf->client() != WINDOW->wlSurface()->resource()->client() || (m_seatGrab && m_seatGrab->m_keyboard) ||
          g_pSessionLockManager->isSessionLocked())) {
@@ -262,6 +308,15 @@ void CSeatManager::setKeyboardFocus(SP<CWLSurfaceResource> surf) {
         return;
     }
 
+    if (preserved && OLD_PRESERVED != preserved && m_keyboard)
+        m_preservedKeyboardGroup = m_keyboard->m_modifiersState.group;
+    else if (!preserved) {
+        if (OLD_PRESERVED && surf == OLD_PRESERVED && m_preservedKeyboardGroup.has_value() && m_keyboard && m_keyboard->m_modifiersState.group != *m_preservedKeyboardGroup)
+            m_keyboard->updateModifiers(m_keyboard->m_modifiersState.depressed, m_keyboard->m_modifiersState.latched, m_keyboard->m_modifiersState.locked,
+                                        *m_preservedKeyboardGroup);
+        m_preservedKeyboardGroup.reset();
+    }
+
     m_listeners.keyboardSurfaceDestroy.reset();
 
     // Don't gate leave on m_state.keyboardFocusResource — the WP can
@@ -275,7 +330,7 @@ void CSeatManager::setKeyboardFocus(SP<CWLSurfaceResource> surf) {
 
         if (preserved && k->focusedSurface() == preserved) {
             k->releasePressedKeys();
-            k->sendMods(0, 0, m_keyboard->m_modifiersState.locked, m_keyboard->m_modifiersState.group);
+            k->sendModsIfChanged(0, 0, m_keyboard->m_modifiersState.locked, m_keyboard->m_modifiersState.group);
             continue;
         }
 
@@ -316,6 +371,7 @@ void CSeatManager::setKeyboardFocus(SP<CWLSurfaceResource> surf) {
             if (!k)
                 continue;
 
+            const bool ALREADY_FOCUSED = k->focusedSurface() == surf;
             k->sendEnter(surf, &keys);
             uint32_t depressed = m_keyboard->m_modifiersState.depressed;
             uint32_t latched   = m_keyboard->m_modifiersState.latched;
@@ -327,7 +383,10 @@ void CSeatManager::setKeyboardFocus(SP<CWLSurfaceResource> surf) {
                 latched |= kb->m_modifiersState.latched;
                 locked |= kb->m_modifiersState.locked;
             }
-            k->sendMods(depressed, latched, locked, m_keyboard->m_modifiersState.group);
+            if (ALREADY_FOCUSED)
+                k->sendModsIfChanged(depressed, latched, locked, m_keyboard->m_modifiersState.group);
+            else
+                k->sendMods(depressed, latched, locked, m_keyboard->m_modifiersState.group);
         }
     }
 
@@ -378,13 +437,81 @@ void CSeatManager::sendKeyboardMods(uint32_t depressed, uint32_t latched, uint32
     }
 }
 
-void CSeatManager::setPointerFocus(SP<CWLSurfaceResource> surf, const Vector2D& local) {
-    const bool dndActive = PROTO::data && PROTO::data->dndActive();
+SP<CWLSurfaceResource> CSeatManager::preservedPointerFocus() {
+    return m_preservedPointerFocus.lock();
+}
 
-    if (m_state.pointerFocus == surf)
+void CSeatManager::releasePreservedPointerFocus() {
+    const auto PRESERVED = m_preservedPointerFocus.lock();
+    m_preservedPointerFocus.reset();
+    m_listeners.preservedPointerSurfaceDestroy.reset();
+
+    if (!PRESERVED || m_state.pointerFocus == PRESERVED)
+        return;
+
+    const auto SURF = Desktop::View::CWLSurface::fromResource(PRESERVED);
+    if (SURF && SURF->constraint())
+        SURF->constraint()->deactivate();
+
+    std::vector<WP<CWLSeatResource>> frameTargets;
+    for (auto const& p : PROTO::seat->m_pointers) {
+        if (!p || p->focusedSurface() != PRESERVED)
+            continue;
+
+        frameTargets.emplace_back(p->m_owner);
+        p->sendLeave();
+    }
+
+    for (auto const& target : frameTargets) {
+        sendPointerFrame(target);
+    }
+
+    m_events.pointerFocusChange.emit();
+}
+
+void CSeatManager::refreshPreservedPointerFocus() {
+    const auto PRESERVED = m_preservedPointerFocus.lock();
+    if (!PRESERVED)
+        return;
+
+    const auto CURRENT = m_state.pointerFocus.lock();
+    if (canPreservePointerFocus(CURRENT, PRESERVED))
+        return;
+
+    const auto CURRENT_WIN   = windowForSurface(CURRENT);
+    const auto PRESERVED_WIN = windowForSurface(PRESERVED);
+    if ((!validMapped(CURRENT_WIN) || CURRENT_WIN->isHidden()) && validMapped(PRESERVED_WIN) && !PRESERVED_WIN->isHidden() && PRESERVED_WIN->m_workspace &&
+        PRESERVED_WIN->m_workspace->visible()) {
+        const auto PSURF = Desktop::View::CWLSurface::fromResource(PRESERVED);
+        const auto BOX   = PSURF ? PSURF->getSurfaceBoxGlobal() : std::nullopt;
+        const auto LOCAL = BOX.has_value() ? g_pInputManager->getMouseCoordsInternal() - BOX->pos() : m_lastLocalCoords;
+        setPointerFocus(PRESERVED, LOCAL);
+        return;
+    }
+
+    releasePreservedPointerFocus();
+}
+
+void CSeatManager::setPointerFocus(SP<CWLSurfaceResource> surf, const Vector2D& local) {
+    const bool             dndActive = PROTO::data && PROTO::data->dndActive();
+
+    const auto             OLD_PRESERVED = m_preservedPointerFocus.lock();
+    const auto             OLD_POINTER   = m_state.pointerFocus.lock();
+
+    SP<CWLSurfaceResource> preserved;
+    if (!dndActive) {
+        if (OLD_PRESERVED && surf == OLD_PRESERVED)
+            preserved.reset();
+        else if (canPreservePointerFocus(surf, OLD_PRESERVED ? OLD_PRESERVED : OLD_POINTER))
+            preserved = OLD_PRESERVED ? OLD_PRESERVED : OLD_POINTER;
+    }
+
+    if (m_state.pointerFocus == surf && m_preservedPointerFocus == preserved)
         return;
 
     if (dndActive && surf) {
+        if (OLD_PRESERVED)
+            releasePreservedPointerFocus();
         if (m_state.dndPointerFocus == surf)
             return;
         LOG(Log::DEBUG, "[seatmgr] Refusing pointer focus during an active dnd, but setting dndPointerFocus");
@@ -399,26 +526,56 @@ void CSeatManager::setPointerFocus(SP<CWLSurfaceResource> surf, const Vector2D& 
     }
 
     m_listeners.pointerSurfaceDestroy.reset();
+    m_listeners.preservedPointerSurfaceDestroy.reset();
 
-    const auto OLDSURF = Desktop::View::CWLSurface::fromResource(m_state.pointerFocus.lock());
-    if (OLDSURF && OLDSURF->constraint())
+    const auto OLDSURF = Desktop::View::CWLSurface::fromResource(OLD_POINTER);
+    if (OLDSURF && OLDSURF->constraint() && OLD_POINTER != preserved && OLD_POINTER != surf)
         OLDSURF->constraint()->deactivate();
+
+    if (OLD_PRESERVED && OLD_PRESERVED != preserved && OLD_PRESERVED != surf) {
+        const auto PRES_SURF = Desktop::View::CWLSurface::fromResource(OLD_PRESERVED);
+        if (PRES_SURF && PRES_SURF->constraint())
+            PRES_SURF->constraint()->deactivate();
+    }
+
+    std::vector<WP<CWLSeatResource>> frameTargets;
+    auto                             addFrameTarget = [&frameTargets](const WP<CWLSeatResource>& target) {
+        if (!target)
+            return;
+        if (std::ranges::find(frameTargets, target) == frameTargets.end())
+            frameTargets.emplace_back(target);
+    };
 
     for (auto const& p : PROTO::seat->m_pointers) {
         if (!p)
             continue;
 
+        if (surf && p->focusedSurface() == surf)
+            continue;
+
+        if (preserved && p->focusedSurface() == preserved) {
+            if (p->releasePressedButtons())
+                addFrameTarget(p->m_owner);
+            continue;
+        }
+
+        if (p->focusedSurface())
+            addFrameTarget(p->m_owner);
+
         p->sendLeave();
     }
 
-    auto lastPointerFocusResource = m_state.pointerFocusResource;
-
     m_state.dndPointerFocus.reset();
     m_state.pointerFocusResource.reset();
-    m_state.pointerFocus = surf;
+    m_state.pointerFocus    = surf;
+    m_preservedPointerFocus = preserved;
+    if (preserved)
+        m_listeners.preservedPointerSurfaceDestroy = preserved->m_events.destroy.listen([this] { releasePreservedPointerFocus(); });
 
     if (!surf) {
-        sendPointerFrame(lastPointerFocusResource);
+        for (auto const& target : frameTargets) {
+            sendPointerFrame(target);
+        }
         m_events.pointerFocusChange.emit();
         return;
     }
@@ -428,6 +585,7 @@ void CSeatManager::setPointerFocus(SP<CWLSurfaceResource> surf, const Vector2D& 
         SURF->constraint()->activate();
 
     m_state.dndPointerFocus = surf;
+    m_lastLocalCoords       = local;
 
     auto client = surf->client();
     for (auto const& r : m_seatResources | std::views::reverse) {
@@ -439,16 +597,34 @@ void CSeatManager::setPointerFocus(SP<CWLSurfaceResource> surf, const Vector2D& 
             if (!p)
                 continue;
 
-            p->sendEnter(surf, local);
+            if (p->focusedSurface() == surf)
+                p->sendMotion(sc<uint32_t>(Time::millis(Time::steadyNow())), local);
+            else
+                p->sendEnter(surf, local);
         }
     }
 
-    if (m_state.pointerFocusResource != lastPointerFocusResource)
-        sendPointerFrame(lastPointerFocusResource);
+    for (auto const& target : frameTargets) {
+        if (target != m_state.pointerFocusResource)
+            sendPointerFrame(target);
+    }
 
     sendPointerFrame();
 
-    m_listeners.pointerSurfaceDestroy = surf->m_events.destroy.listen([this] { setPointerFocus(nullptr, {}); });
+    if (!Render::surfaceHiddenFromScreenShare(surf) && Pointer::mgr())
+        Pointer::mgr()->syncPublicPointerPosition();
+
+    m_listeners.pointerSurfaceDestroy = surf->m_events.destroy.listen([this] {
+        const auto PRESERVED = preservedPointerFocus();
+        const auto WINDOW    = windowForSurface(PRESERVED);
+        if (validMapped(WINDOW) && !WINDOW->isHidden() && WINDOW->m_workspace && WINDOW->m_workspace->visible()) {
+            const auto PSURF = Desktop::View::CWLSurface::fromResource(PRESERVED);
+            const auto BOX   = PSURF ? PSURF->getSurfaceBoxGlobal() : std::nullopt;
+            const auto LOCAL = BOX.has_value() ? g_pInputManager->getMouseCoordsInternal() - BOX->pos() : m_lastLocalCoords;
+            setPointerFocus(PRESERVED, LOCAL);
+        } else
+            setPointerFocus(nullptr, {});
+    });
 
     m_events.pointerFocusChange.emit();
     m_events.dndPointerFocusChange.emit();
@@ -457,6 +633,11 @@ void CSeatManager::setPointerFocus(SP<CWLSurfaceResource> surf, const Vector2D& 
 void CSeatManager::sendPointerMotion(uint32_t timeMs, const Vector2D& local) {
     if (!m_state.pointerFocusResource)
         return;
+
+    m_lastLocalCoords = local;
+
+    if (!Render::surfaceHiddenFromScreenShare(m_state.pointerFocus.lock()) && Pointer::mgr())
+        Pointer::mgr()->syncPublicPointerPosition();
 
     for (auto const& s : m_seatResources) {
         if (s->resource->client() != m_state.pointerFocusResource->client())

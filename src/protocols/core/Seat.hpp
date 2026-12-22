@@ -73,21 +73,24 @@ class CWLPointerResource {
     CWLPointerResource(SP<CWlPointer> resource_, SP<CWLSeatResource> owner_);
     ~CWLPointerResource();
 
-    bool                good();
-    int                 version();
-    void                sendEnter(SP<CWLSurfaceResource> surface, const Vector2D& local);
-    void                sendLeave();
-    void                sendMotion(uint32_t timeMs, const Vector2D& local);
-    void                sendButton(uint32_t timeMs, uint32_t button, wl_pointer_button_state state);
-    void                sendAxis(uint32_t timeMs, wl_pointer_axis axis, double value);
-    void                sendFrame();
-    void                sendAxisSource(wl_pointer_axis_source source);
-    void                sendAxisStop(uint32_t timeMs, wl_pointer_axis axis);
-    void                sendAxisDiscrete(wl_pointer_axis axis, int32_t discrete);
-    void                sendAxisValue120(wl_pointer_axis axis, int32_t value120);
-    void                sendAxisRelativeDirection(wl_pointer_axis axis, wl_pointer_axis_relative_direction direction);
+    bool                   good();
+    int                    version();
+    void                   sendEnter(SP<CWLSurfaceResource> surface, const Vector2D& local);
+    void                   sendLeave();
+    void                   sendMotion(uint32_t timeMs, const Vector2D& local);
+    void                   sendButton(uint32_t timeMs, uint32_t button, wl_pointer_button_state state);
+    void                   sendAxis(uint32_t timeMs, wl_pointer_axis axis, double value);
+    void                   sendFrame();
+    void                   sendAxisSource(wl_pointer_axis_source source);
+    void                   sendAxisStop(uint32_t timeMs, wl_pointer_axis axis);
+    void                   sendAxisDiscrete(wl_pointer_axis axis, int32_t discrete);
+    void                   sendAxisValue120(wl_pointer_axis axis, int32_t value120);
+    void                   sendAxisRelativeDirection(wl_pointer_axis axis, wl_pointer_axis_relative_direction direction);
 
-    WP<CWLSeatResource> m_owner;
+    SP<CWLSurfaceResource> focusedSurface();
+    bool                   releasePressedButtons();
+
+    WP<CWLSeatResource>    m_owner;
 
     struct {
         CSignalT<> destroyed;
@@ -122,6 +125,7 @@ class CWLKeyboardResource {
     void                   sendLeave();
     void                   sendKey(uint32_t timeMs, uint32_t key, wl_keyboard_key_state state);
     void                   sendMods(uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group);
+    void                   sendModsIfChanged(uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group);
     void                   repeatInfo(uint32_t rate, uint32_t delayMs);
 
     SP<CWLSurfaceResource> focusedSurface();
@@ -139,9 +143,14 @@ class CWLKeyboardResource {
         CHyprSignalListener destroySurface;
     } m_listeners;
 
-    std::string m_lastKeymap  = "<none>";
-    uint32_t    m_lastRate    = 0;
-    uint32_t    m_lastDelayMs = 0;
+    std::string m_lastKeymap    = "<none>";
+    uint32_t    m_lastRate      = 0;
+    uint32_t    m_lastDelayMs   = 0;
+    uint32_t    m_lastDepressed = 0;
+    uint32_t    m_lastLatched   = 0;
+    uint32_t    m_lastLocked    = 0;
+    uint32_t    m_lastGroup     = 0;
+    bool        m_hasSentMods   = false;
 };
 
 class CWLSeatResource {

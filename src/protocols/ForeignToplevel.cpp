@@ -111,7 +111,7 @@ void CForeignToplevelList::onUnmap(PHLWINDOW pWindow) {
         return;
 
     const auto H = handleForWindow(pWindow);
-    if UNLIKELY (!H)
+    if UNLIKELY (!H || H->m_closed)
         return;
 
     H->m_resource->sendClosed();
@@ -123,19 +123,9 @@ bool CForeignToplevelList::good() {
 }
 
 CForeignToplevelProtocol::CForeignToplevelProtocol(const wl_interface* iface, const int& ver, const std::string& name) : IWaylandProtocol(iface, ver, name) {
-    static auto P = Event::bus()->m_events.window.open.listen([this](PHLWINDOW window) {
-        if (!windowValidForForeign(window))
-            return;
-
-        for (auto const& m : m_managers) {
-            m->onMap(window);
-        }
-    });
+    static auto P = Event::bus()->m_events.window.open.listen([this](PHLWINDOW window) { updateWindow(window); });
 
     static auto P1 = Event::bus()->m_events.window.close.listen([this](PHLWINDOW window) {
-        if (!windowValidForForeign(window))
-            return;
-
         for (auto const& m : m_managers) {
             m->onUnmap(window);
         }
@@ -158,6 +148,22 @@ CForeignToplevelProtocol::CForeignToplevelProtocol(const wl_interface* iface, co
             m->onClass(window);
         }
     });
+
+    static auto P4 = Event::bus()->m_events.window.updateRules.listen([this](PHLWINDOW window) { updateWindow(window); });
+}
+
+void CForeignToplevelProtocol::updateWindow(PHLWINDOW pWindow) {
+    if (!pWindow)
+        return;
+
+    const bool VALID = windowValidForForeign(pWindow);
+    for (auto const& m : m_managers) {
+        const auto H = m->handleForWindow(pWindow);
+        if (!VALID && H && !H->m_closed)
+            m->onUnmap(pWindow);
+        else if (VALID && (!H || H->m_closed))
+            m->onMap(pWindow);
+    }
 }
 
 void CForeignToplevelProtocol::bindManager(wl_client* client, void* data, uint32_t ver, uint32_t id) {
@@ -180,7 +186,7 @@ void CForeignToplevelProtocol::destroyHandle(CForeignToplevelHandle* handle) {
 }
 
 bool CForeignToplevelProtocol::windowValidForForeign(PHLWINDOW pWindow) {
-    return validMapped(pWindow) && !pWindow->backend().traits().overrideRedirect;
+    return validMapped(pWindow) && !pWindow->backend().traits().overrideRedirect && !pWindow->m_ruleApplicator->hideFromScreenShare().valueOrDefault();
 }
 
 PHLWINDOW CForeignToplevelProtocol::windowFromHandleResource(wl_resource* res) {

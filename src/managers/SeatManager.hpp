@@ -6,6 +6,7 @@
 #include "../helpers/math/Math.hpp"
 #include "../protocols/types/DataDevice.hpp"
 #include "../devices/IKeyboard.hpp"
+#include <optional>
 #include <vector>
 
 constexpr size_t MAX_SERIAL_STORE_LEN = 100;
@@ -87,6 +88,9 @@ class CSeatManager {
     CKeyboardEventHandlerStack m_keyboardEventHandlers;
 
     void                       setPointerFocus(SP<CWLSurfaceResource> surf, const Vector2D& local);
+    SP<CWLSurfaceResource>     preservedPointerFocus();
+    void                       releasePreservedPointerFocus();
+    void                       refreshPreservedPointerFocus();
     void                       sendPointerMotion(uint32_t timeMs, const Vector2D& local);
     void                       sendPointerButton(uint32_t timeMs, uint32_t key, wl_pointer_button_state state);
     void                       sendPointerFrame();
@@ -182,6 +186,8 @@ class CSeatManager {
 
     std::vector<SP<SSeatResourceContainer>> m_seatResources;
     WP<CWLSurfaceResource>                  m_preservedKeyboardFocus;
+    std::optional<uint32_t>                 m_preservedKeyboardGroup;
+    WP<CWLSurfaceResource>                  m_preservedPointerFocus;
     void                                    onNewSeatResource(SP<CWLSeatResource> resource);
     SP<SSeatResourceContainer>              containerForResource(SP<CWLSeatResource> seatResource);
 
@@ -191,6 +197,7 @@ class CSeatManager {
         CHyprSignalListener newSeatResource;
         CHyprSignalListener keyboardSurfaceDestroy;
         CHyprSignalListener pointerSurfaceDestroy;
+        CHyprSignalListener preservedPointerSurfaceDestroy;
         CHyprSignalListener touchSurfaceDestroy;
     } m_listeners;
 

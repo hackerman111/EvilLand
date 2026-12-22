@@ -40,6 +40,8 @@ class CForeignToplevelList {
     SP<CForeignToplevelHandle>              handleForWindow(PHLWINDOW pWindow);
 
     std::vector<WP<CForeignToplevelHandle>> m_handles;
+
+    friend class CForeignToplevelProtocol;
 };
 
 class CForeignToplevelProtocol : public IWaylandProtocol {
@@ -48,6 +50,7 @@ class CForeignToplevelProtocol : public IWaylandProtocol {
 
     virtual void bindManager(wl_client* client, void* data, uint32_t ver, uint32_t id);
     PHLWINDOW    windowFromHandleResource(wl_resource* res);
+    void         updateWindow(PHLWINDOW pWindow);
 
   private:
     void onManagerResourceDestroy(CForeignToplevelList* mgr);

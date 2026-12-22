@@ -57,6 +57,8 @@ struct SState {
     uint32_t                                          bufferHeight = 0;
     uint32_t                                          bufferStride = 0;
 
+    bool                                              overlayCursor = false;
+    bool                                              cursorCheck   = false;
     bool                                              frameReceived = false;
     bool                                              shouldExit    = false;
 };
@@ -131,7 +133,7 @@ static bool requestMonitorCapture(SState& state) {
     if (!state.monitor)
         return false;
 
-    state.monitorFrame = makeShared<CCZwlrScreencopyFrameV1>(state.screencopyMgr->sendCaptureOutput(0, rc<wl_proxy*>(state.monitor->resource())));
+    state.monitorFrame = makeShared<CCZwlrScreencopyFrameV1>(state.screencopyMgr->sendCaptureOutput(state.overlayCursor ? 1 : 0, rc<wl_proxy*>(state.monitor->resource())));
     state.monitorFrame->setBuffer([&state](CCZwlrScreencopyFrameV1*, uint32_t fmt, uint32_t w, uint32_t h, uint32_t stride) {
         state.bufferFormat = fmt;
         state.bufferWidth  = w;
@@ -164,6 +166,33 @@ static bool printMonitorChecksum(const SState& state) {
     const auto DATA = mmap(nullptr, SIZE, PROT_READ, MAP_SHARED, state.bufferFD, 0);
     if (DATA == MAP_FAILED)
         return false;
+
+    if (state.cursorCheck) {
+        uint32_t redCount = 0, greenCount = 0;
+        uint32_t redMinX = UINT32_MAX, redMinY = UINT32_MAX, greenMinX = UINT32_MAX, greenMinY = UINT32_MAX;
+        for (uint32_t y = 80; y < state.bufferHeight; ++y) {
+            const auto ROW = rc<const uint32_t*>(rc<const uint8_t*>(DATA) + sc<size_t>(y) * state.bufferStride);
+            for (uint32_t x = 0; x < state.bufferWidth; ++x) {
+                const uint32_t RGB = ROW[x] & 0xFFFFFFU;
+                const uint32_t R   = (RGB >> 16) & 0xFFU;
+                const uint32_t G   = (RGB >> 8) & 0xFFU;
+                const uint32_t B   = RGB & 0xFFU;
+                if (R > 200 && G < 50 && B < 50) {
+                    ++redCount;
+                    redMinX = std::min(redMinX, x);
+                    redMinY = std::min(redMinY, y);
+                } else if (G > 200 && R < 50 && B < 50) {
+                    ++greenCount;
+                    greenMinX = std::min(greenMinX, x);
+                    greenMinY = std::min(greenMinY, y);
+                }
+            }
+        }
+        munmap(DATA, SIZE);
+        std::println("red={}@{},{} green={}@{},{}", redCount, redCount ? redMinX : 0U, redCount ? redMinY : 0U, greenCount, greenCount ? greenMinX : 0U,
+                     greenCount ? greenMinY : 0U);
+        return true;
+    }
 
     uint64_t hash = 14695981039346656037ULL;
     for (uint32_t y = 0; y < state.bufferHeight; ++y) {
@@ -318,16 +347,19 @@ static void disconnect(SState& state) {
 }
 
 int main(int argc, char** argv) {
-    const bool MONITOR_CAPTURE = argc == 3 && std::string_view{argv[1]} == "--monitor";
+    const bool MONITOR_CAPTURE = (argc == 3 || (argc == 4 && (std::string_view{argv[3]} == "--overlay-cursor" || std::string_view{argv[3]} == "--cursor-check"))) &&
+        std::string_view{argv[1]} == "--monitor";
     if (argc != 2 && !MONITOR_CAPTURE) {
-        std::println(stderr, "usage: toplevel-capture <app-id> | --monitor <output-name>");
+        std::println(stderr, "usage: toplevel-capture <app-id> | --monitor <output-name> [--overlay-cursor|--cursor-check]");
         return 1;
     }
 
     SState state;
-    if (MONITOR_CAPTURE)
-        state.monitorName = argv[2];
-    else
+    if (MONITOR_CAPTURE) {
+        state.monitorName   = argv[2];
+        state.overlayCursor = argc == 4;
+        state.cursorCheck   = argc == 4 && std::string_view{argv[3]} == "--cursor-check";
+    } else
         state.targetAppID = argv[1];
     state.display = wl_display_connect(nullptr);
     if (!state.display) {

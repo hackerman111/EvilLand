@@ -13,6 +13,12 @@
 #include <wayland-client.h>
 #include <wayland.hpp>
 #include <xdg-shell.hpp>
+#include <ext-idle-notify-v1.hpp>
+#include <ext-foreign-toplevel-list-v1.hpp>
+#include <wlr-foreign-toplevel-management-unstable-v1.hpp>
+#include <pointer-constraints-unstable-v1.hpp>
+#include <vector>
+#include <unordered_map>
 
 #include <hyprutils/memory/SharedPtr.hpp>
 #include <hyprutils/math/Vector2D.hpp>
@@ -21,32 +27,69 @@
 using Hyprutils::Math::Vector2D;
 using namespace Hyprutils::Memory;
 
+struct SForeignHandleWlr {
+    CSharedPointer<CCZwlrForeignToplevelHandleV1> handle;
+    std::string                                   appID;
+    bool                                          closed = false;
+};
+
+struct SForeignHandleExt {
+    CSharedPointer<CCExtForeignToplevelHandleV1> handle;
+    std::string                                  appID;
+    bool                                         closed = false;
+};
+
 struct SWlState {
-    wl_display*                    display;
-    CSharedPointer<CCWlRegistry>   registry;
+    wl_display*                                    display;
+    CSharedPointer<CCWlRegistry>                   registry;
 
-    CSharedPointer<CCWlCompositor> wlCompositor;
-    CSharedPointer<CCWlSeat>       wlSeat;
-    CSharedPointer<CCWlShm>        wlShm;
-    CSharedPointer<CCXdgWmBase>    xdgShell;
+    CSharedPointer<CCWlCompositor>                 wlCompositor;
+    CSharedPointer<CCWlSeat>                       wlSeat;
+    CSharedPointer<CCWlShm>                        wlShm;
+    CSharedPointer<CCXdgWmBase>                    xdgShell;
+    CSharedPointer<CCWlDataDeviceManager>          dataDeviceMgr;
+    CSharedPointer<CCWlDataDevice>                 dataDevice;
+    CSharedPointer<CCWlDataSource>                 dataSource;
+    CSharedPointer<CCWlDataOffer>                  currentOffer;
+    std::vector<CSharedPointer<CCWlDataOffer>>     pendingOffers;
+    CSharedPointer<CCExtIdleNotifierV1>            idleNotifier;
+    CSharedPointer<CCExtIdleNotificationV1>        idleNotification;
+    CSharedPointer<CCZwlrForeignToplevelManagerV1> foreignWlr;
+    CSharedPointer<CCExtForeignToplevelListV1>     foreignExt;
+    CSharedPointer<CCZwpPointerConstraintsV1>      pointerConstraints;
+    CSharedPointer<CCZwpLockedPointerV1>           lockedPointer;
+    std::vector<CSharedPointer<SForeignHandleWlr>> wlrHandles;
+    std::vector<CSharedPointer<SForeignHandleExt>> extHandles;
 
-    CSharedPointer<CCWlShmPool>    shmPool;
-    CSharedPointer<CCWlBuffer>     shmBuf;
-    int                            shmFd;
-    size_t                         shmBufSize;
-    bool                           xrgb8888_support = false;
+    CSharedPointer<CCWlShmPool>                    shmPool;
+    CSharedPointer<CCWlBuffer>                     shmBuf;
+    int                                            shmFd            = -1;
+    size_t                                         shmBufSize       = 0;
+    bool                                           xrgb8888_support = false;
 
-    CSharedPointer<CCWlSurface>    surf;
-    CSharedPointer<CCXdgSurface>   xdgSurf;
-    CSharedPointer<CCXdgToplevel>  xdgToplevel;
-    Vector2D                       geom = {1280, 720};
+    CSharedPointer<CCWlSurface>                    cursorSurf;
+    CSharedPointer<CCWlShmPool>                    cursorPool;
+    CSharedPointer<CCWlBuffer>                     cursorBuf;
+    int                                            cursorFd = -1;
 
-    CSharedPointer<CCWlKeyboard>   keyboard;
-    uint32_t                       lastLocked = 0;
-    uint32_t                       enters = 0, leaves = 0, presses = 0, releases = 0;
-    bool                           focused = false, active = false, suspended = false;
-    bool                           unmapped = false;
-    std::string                    appID    = "keyboard-modifiers";
+    CSharedPointer<CCWlSurface>                    surf;
+    CSharedPointer<CCXdgSurface>                   xdgSurf;
+    CSharedPointer<CCXdgToplevel>                  xdgToplevel;
+    Vector2D                                       geom = {1280, 720};
+
+    CSharedPointer<CCWlKeyboard>                   keyboard;
+    CSharedPointer<CCWlPointer>                    pointer;
+    uint32_t                                       lastLocked = 0, lastGroup = 0, modEvents = 0;
+    uint32_t                                       lastSeatSerial = 0, lastPtrEnterSerial = 0;
+    uint32_t                                       enters = 0, leaves = 0, presses = 0, releases = 0;
+    uint32_t                                       ptrEnters = 0, ptrLeaves = 0, ptrMotions = 0, ptrUnlocked = 0;
+    uint32_t                                       selectionEvents = 0, offerEvents = 0;
+    uint32_t                                       idledCount = 0, resumedCount = 0;
+    bool                                           focused = false, active = false, suspended = false;
+    bool                                           ptrFocused = false, ptrLocked = false;
+    bool                                           unmapped = false;
+    std::string                                    copyText;
+    std::string                                    appID = "keyboard-modifiers";
 };
 
 static std::ofstream logfile;
@@ -87,6 +130,37 @@ static bool bindRegistry(SWlState& state) {
         } else if (NAME == "xdg_wm_base") {
             debugLog("  > binding to global: {} (version {}) with id {}", name, version, id);
             state.xdgShell = makeShared<CCXdgWmBase>((wl_proxy*)wl_registry_bind((wl_registry*)state.registry->resource(), id, &xdg_wm_base_interface, std::min(version, 6U)));
+        } else if (NAME == "wl_data_device_manager") {
+            state.dataDeviceMgr = makeShared<CCWlDataDeviceManager>(
+                (wl_proxy*)wl_registry_bind((wl_registry*)state.registry->resource(), id, &wl_data_device_manager_interface, std::min(version, 3U)));
+        } else if (NAME == "ext_idle_notifier_v1") {
+            state.idleNotifier =
+                makeShared<CCExtIdleNotifierV1>((wl_proxy*)wl_registry_bind((wl_registry*)state.registry->resource(), id, &ext_idle_notifier_v1_interface, std::min(version, 2U)));
+        } else if (NAME == "zwlr_foreign_toplevel_manager_v1") {
+            state.foreignWlr = makeShared<CCZwlrForeignToplevelManagerV1>(
+                (wl_proxy*)wl_registry_bind((wl_registry*)state.registry->resource(), id, &zwlr_foreign_toplevel_manager_v1_interface, std::min(version, 3U)));
+            state.foreignWlr->setToplevel([&](CCZwlrForeignToplevelManagerV1*, wl_proxy* res) {
+                auto h    = makeShared<SForeignHandleWlr>();
+                h->handle = makeShared<CCZwlrForeignToplevelHandleV1>(res);
+                auto* raw = h.get();
+                h->handle->setAppId([raw](CCZwlrForeignToplevelHandleV1*, const char* appId) { raw->appID = appId ? appId : ""; });
+                h->handle->setClosed([raw](CCZwlrForeignToplevelHandleV1*) { raw->closed = true; });
+                state.wlrHandles.emplace_back(std::move(h));
+            });
+        } else if (NAME == "ext_foreign_toplevel_list_v1") {
+            state.foreignExt = makeShared<CCExtForeignToplevelListV1>(
+                (wl_proxy*)wl_registry_bind((wl_registry*)state.registry->resource(), id, &ext_foreign_toplevel_list_v1_interface, std::min(version, 1U)));
+            state.foreignExt->setToplevel([&](CCExtForeignToplevelListV1*, wl_proxy* res) {
+                auto h    = makeShared<SForeignHandleExt>();
+                h->handle = makeShared<CCExtForeignToplevelHandleV1>(res);
+                auto* raw = h.get();
+                h->handle->setAppId([raw](CCExtForeignToplevelHandleV1*, const char* appId) { raw->appID = appId ? appId : ""; });
+                h->handle->setClosed([raw](CCExtForeignToplevelHandleV1*) { raw->closed = true; });
+                state.extHandles.emplace_back(std::move(h));
+            });
+        } else if (NAME == "zwp_pointer_constraints_v1") {
+            state.pointerConstraints =
+                makeShared<CCZwpPointerConstraintsV1>((wl_proxy*)wl_registry_bind((wl_registry*)state.registry->resource(), id, &zwp_pointer_constraints_v1_interface, 1));
         }
     });
     state.registry->setGlobalRemove([](CCWlRegistry* r, uint32_t id) { debugLog("Global {} removed", id); });
@@ -227,23 +301,103 @@ static bool setupSeat(SWlState& state) {
     state.keyboard->setModifiers([&](CCWlKeyboard* p, uint32_t serial, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
         debugLog("modifiers: depressed={} latched={} locked={} group={}", depressed, latched, locked, group);
         state.lastLocked = locked;
+        state.lastGroup  = group;
+        ++state.modEvents;
     });
 
-    state.keyboard->setEnter([&](CCWlKeyboard*, uint32_t, wl_proxy*, wl_array*) {
-        state.focused = true;
+    state.keyboard->setEnter([&](CCWlKeyboard*, uint32_t serial, wl_proxy*, wl_array*) {
+        state.lastSeatSerial = serial;
+        state.focused        = true;
         ++state.enters;
     });
     state.keyboard->setLeave([&](CCWlKeyboard*, uint32_t, wl_proxy*) {
         state.focused = false;
         ++state.leaves;
     });
-    state.keyboard->setKey([&](CCWlKeyboard*, uint32_t, uint32_t, uint32_t, uint32_t keyState) {
+    state.keyboard->setKey([&](CCWlKeyboard*, uint32_t serial, uint32_t, uint32_t, uint32_t keyState) {
+        state.lastSeatSerial = serial;
         if (keyState == WL_KEYBOARD_KEY_STATE_PRESSED)
             ++state.presses;
         else if (keyState == WL_KEYBOARD_KEY_STATE_RELEASED)
             ++state.releases;
     });
 
+    state.pointer = makeShared<CCWlPointer>(state.wlSeat->sendGetPointer());
+    if (state.pointer && state.pointer->resource()) {
+        state.pointer->setEnter([&](CCWlPointer*, uint32_t serial, wl_proxy*, wl_fixed_t, wl_fixed_t) {
+            state.lastSeatSerial     = serial;
+            state.lastPtrEnterSerial = serial;
+            state.ptrFocused         = true;
+            ++state.ptrEnters;
+        });
+        state.pointer->setLeave([&](CCWlPointer*, uint32_t, wl_proxy*) {
+            state.ptrFocused = false;
+            ++state.ptrLeaves;
+        });
+        state.pointer->setMotion([&](CCWlPointer*, uint32_t, wl_fixed_t, wl_fixed_t) { ++state.ptrMotions; });
+        state.pointer->setButton([&](CCWlPointer*, uint32_t serial, uint32_t, uint32_t, uint32_t) { state.lastSeatSerial = serial; });
+    }
+
+    if (state.dataDeviceMgr && state.dataDeviceMgr->resource()) {
+        state.dataDevice = makeShared<CCWlDataDevice>(state.dataDeviceMgr->sendGetDataDevice(state.wlSeat.get()));
+        if (state.dataDevice && state.dataDevice->resource()) {
+            state.dataDevice->setDataOffer([&](CCWlDataDevice*, wl_proxy* id) {
+                auto offer = makeShared<CCWlDataOffer>(id);
+                state.pendingOffers.emplace_back(std::move(offer));
+                ++state.offerEvents;
+            });
+            state.dataDevice->setSelection([&](CCWlDataDevice*, wl_proxy* id) {
+                ++state.selectionEvents;
+                state.currentOffer.reset();
+                if (!id)
+                    return;
+                for (auto const& o : state.pendingOffers) {
+                    if (o && o->resource() == id) {
+                        state.currentOffer = o;
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    return true;
+}
+
+static bool setSolidCursor(SWlState& state, uint32_t color) {
+    if (!state.pointer || !state.wlCompositor || !state.wlShm)
+        return false;
+
+    const int    W = 16, H = 16;
+    const size_t SIZE = W * H * 4;
+    if (!state.cursorSurf)
+        state.cursorSurf = makeShared<CCWlSurface>(state.wlCompositor->sendCreateSurface());
+
+    if (!state.cursorPool) {
+        const std::string NAME = std::format("/wl-shm-cursor-{}", getpid());
+        state.cursorFd         = shm_open(NAME.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (state.cursorFd < 0)
+            return false;
+        shm_unlink(NAME.c_str());
+        if (ftruncate(state.cursorFd, SIZE) < 0)
+            return false;
+        state.cursorPool = makeShared<CCWlShmPool>(state.wlShm->sendCreatePool(state.cursorFd, SIZE));
+    }
+
+    auto* mem = static_cast<uint32_t*>(mmap(nullptr, SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, state.cursorFd, 0));
+    if (mem == MAP_FAILED)
+        return false;
+    for (int i = 0; i < W * H; ++i) {
+        mem[i] = color;
+    }
+    munmap(mem, SIZE);
+
+    state.cursorBuf = makeShared<CCWlBuffer>(state.cursorPool->sendCreateBuffer(0, W, H, W * 4, WL_SHM_FORMAT_ARGB8888));
+    state.cursorSurf->sendAttach(state.cursorBuf.get(), 0, 0);
+    state.cursorSurf->sendDamageBuffer(0, 0, W, H);
+    state.cursorSurf->sendCommit();
+    state.pointer->sendSetCursor(state.lastPtrEnterSerial, state.cursorSurf.get(), 0, 0);
+    wl_display_roundtrip(state.display);
     return true;
 }
 
@@ -253,6 +407,95 @@ static void parseRequest(SWlState& state, std::string req) {
     else if (req.starts_with("stats")) {
         wl_display_roundtrip(state.display);
         clientLog("{} {} {} {} {} {}", state.focused, state.active, state.enters, state.leaves, state.presses, state.releases);
+    } else if (req.starts_with("ptrstats")) {
+        wl_display_roundtrip(state.display);
+        clientLog("{} {} {} {} {} {}", state.ptrFocused, state.ptrEnters, state.ptrLeaves, state.ptrMotions, state.ptrLocked, state.ptrUnlocked);
+    } else if (req.starts_with("lockptr")) {
+        if (state.pointerConstraints && state.surf && state.pointer) {
+            state.lockedPointer = makeShared<CCZwpLockedPointerV1>(
+                state.pointerConstraints->sendLockPointer(state.surf->resource(), state.pointer->resource(), nullptr, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT));
+            state.lockedPointer->setLocked([&](CCZwpLockedPointerV1*) { state.ptrLocked = true; });
+            state.lockedPointer->setUnlocked([&](CCZwpLockedPointerV1*) {
+                state.ptrLocked = false;
+                ++state.ptrUnlocked;
+            });
+            wl_display_roundtrip(state.display);
+        }
+        clientLog("locked");
+    } else if (req.starts_with("clipstats")) {
+        wl_display_roundtrip(state.display);
+        clientLog("{} {}", state.selectionEvents, state.offerEvents);
+    } else if (req.starts_with("copy ")) {
+        state.copyText = req.substr(5, req.find('\n') - 5);
+        if (state.dataDeviceMgr && state.dataDevice) {
+            state.dataSource = makeShared<CCWlDataSource>(state.dataDeviceMgr->sendCreateDataSource());
+            state.dataSource->sendOffer("text/plain");
+            state.dataSource->setSend([&](CCWlDataSource*, const char*, int32_t fd) {
+                (void)write(fd, state.copyText.data(), state.copyText.size());
+                close(fd);
+            });
+            state.dataSource->setCancelled([&](CCWlDataSource*) { state.dataSource.reset(); });
+            state.dataDevice->sendSetSelection(state.dataSource.get(), state.lastSeatSerial);
+            wl_display_roundtrip(state.display);
+        }
+        clientLog("copied");
+    } else if (req.starts_with("paste")) {
+        wl_display_roundtrip(state.display);
+        std::string result = "<none>";
+        if (state.currentOffer) {
+            int fds[2]{-1, -1};
+            if (pipe(fds) == 0) {
+                state.currentOffer->sendReceive("text/plain", fds[1]);
+                close(fds[1]);
+                wl_display_flush(state.display);
+                pollfd pfd{.fd = fds[0], .events = POLLIN};
+                if (poll(&pfd, 1, 1000) == 1 && (pfd.revents & POLLIN)) {
+                    std::array<char, 256> buf{};
+                    const auto            N = read(fds[0], buf.data(), buf.size());
+                    if (N > 0)
+                        result.assign(buf.data(), static_cast<size_t>(N));
+                }
+                close(fds[0]);
+            }
+        }
+        clientLog("{}", result);
+    } else if (req.starts_with("modstats")) {
+        wl_display_roundtrip(state.display);
+        clientLog("{} {} {}", state.modEvents, state.lastGroup, state.lastLocked);
+    } else if (req.starts_with("idlewatch ")) {
+        const auto MS = static_cast<uint32_t>(std::stoul(req.substr(10)));
+        if (state.idleNotifier && state.wlSeat) {
+            state.idleNotification = makeShared<CCExtIdleNotificationV1>(state.idleNotifier->sendGetIdleNotification(MS, state.wlSeat->resource()));
+            state.idleNotification->setIdled([&](CCExtIdleNotificationV1*) { ++state.idledCount; });
+            state.idleNotification->setResumed([&](CCExtIdleNotificationV1*) { ++state.resumedCount; });
+            wl_display_roundtrip(state.display);
+        }
+        clientLog("watching");
+    } else if (req.starts_with("idlestats")) {
+        wl_display_roundtrip(state.display);
+        clientLog("{} {}", state.idledCount, state.resumedCount);
+    } else if (req.starts_with("foreign")) {
+        wl_display_roundtrip(state.display);
+        std::string wlrList, extList;
+        for (auto const& h : state.wlrHandles) {
+            if (h->closed || h->appID.empty())
+                continue;
+            if (!wlrList.empty())
+                wlrList += ',';
+            wlrList += h->appID;
+        }
+        for (auto const& h : state.extHandles) {
+            if (h->closed || h->appID.empty())
+                continue;
+            if (!extList.empty())
+                extList += ',';
+            extList += h->appID;
+        }
+        clientLog("wlr:{} ext:{}", wlrList, extList);
+    } else if (req.starts_with("setcursor ")) {
+        const auto COLOR = static_cast<uint32_t>(std::stoul(req.substr(10), nullptr, 16));
+        setSolidCursor(state, COLOR);
+        clientLog("cursor");
     } else if (req.starts_with("suspended")) {
         wl_display_roundtrip(state.display);
         clientLog("{}", state.suspended);

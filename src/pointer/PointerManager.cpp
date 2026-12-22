@@ -17,6 +17,7 @@
 #include "../managers/input/InputManager.hpp"
 #include "../render/Renderer.hpp"
 #include "../render/OpenGL.hpp"
+#include "../render/ScreenShare.hpp"
 #include "../desktop/state/FocusState.hpp"
 #include "../managers/SeatManager.hpp"
 #include "../helpers/time/Time.hpp"
@@ -173,6 +174,31 @@ Vector2D CPointerManager::untransformedPosition() const {
     return m_pointerPos;
 }
 
+void CPointerManager::syncPublicPointerPosition() {
+    m_publicPointerPos    = m_pointerPos;
+    m_hasPublicPointerPos = true;
+}
+
+Vector2D CPointerManager::publicPointerPosition() const {
+    return m_hasPublicPointerPos ? m_publicPointerPos : m_pointerPos;
+}
+
+void CPointerManager::setPublicCursorUpdatesBlocked(bool blocked) {
+    m_blockPublicCursorUpdates = blocked;
+}
+
+void CPointerManager::syncPublicCursorImage() {
+    if (m_blockPublicCursorUpdates || (g_pSeatManager && Render::surfaceHiddenFromScreenShare(g_pSeatManager->m_state.pointerFocus.lock())))
+        return;
+
+    m_publicCursorImage   = sc<SCursorImageData>(m_currentCursorImage);
+    m_publicCursorSurface = m_currentCursorImage.surface;
+    if (!m_publicCursorImage.pBuffer && m_currentCursorImage.surface && m_currentCursorImage.surface->resource()->m_current.texture)
+        m_publicCursorImage.bufferTex = m_currentCursorImage.surface->resource()->m_current.texture;
+    m_publicCursorImages   = m_cursorImages;
+    m_hasPublicCursorImage = m_publicCursorImage.pBuffer || m_publicCursorImage.bufferTex || !m_publicCursorSurface.expired();
+}
+
 Vector2D CPointerManager::hotspot() {
     return m_currentCursorImage.hotspot;
 }
@@ -194,6 +220,7 @@ void CPointerManager::setCursorBuffer(SP<Aquamarine::IBuffer> buf, const Vector2
         if (hotspot != m_currentCursorImage.hotspot || scale != m_currentCursorImage.scale) {
             m_currentCursorImage.hotspot = hotspot;
             m_currentCursorImage.scale   = scale;
+            syncPublicCursorImage();
             recheckEnteredOutputs();
             updateCursorBackend();
             damageIfSoftware();
@@ -215,6 +242,7 @@ void CPointerManager::setCursorBuffer(SP<Aquamarine::IBuffer> buf, const Vector2
     m_currentCursorImage.hotspot = hotspot;
     m_currentCursorImage.scale   = scale;
 
+    syncPublicCursorImage();
     recheckEnteredOutputs();
     updateCursorBackend();
     damageIfSoftware();
@@ -249,6 +277,7 @@ void CPointerManager::setCursorBuffers(const std::vector<SCursorImageData>& imag
     sc<SCursorImageData&>(m_currentCursorImage) = std::move(representative);
     m_cursorImages                              = std::move(pending);
 
+    syncPublicCursorImage();
     recheckEnteredOutputs();
     updateCursorBackend();
     damageIfSoftware();
@@ -262,6 +291,7 @@ void CPointerManager::setCursorSurface(SP<Desktop::View::CWLSurface> surf, const
         if (hotspot != m_currentCursorImage.hotspot || (surf && surf->resource() ? surf->resource()->m_current.scale : 1.F) != m_currentCursorImage.scale) {
             m_currentCursorImage.hotspot = hotspot;
             m_currentCursorImage.scale   = surf && surf->resource() ? surf->resource()->m_current.scale : 1.F;
+            syncPublicCursorImage();
             recheckEnteredOutputs();
             updateCursorBackend();
             damageIfSoftware();
@@ -284,6 +314,7 @@ void CPointerManager::setCursorSurface(SP<Desktop::View::CWLSurface> surf, const
             damageIfSoftware();
             m_currentCursorImage.size  = m_currentCursorImage.surface->resource()->m_current.texture ? m_currentCursorImage.surface->resource()->m_current.bufferSize : Vector2D{};
             m_currentCursorImage.scale = m_currentCursorImage.surface ? m_currentCursorImage.surface->resource()->m_current.scale : 1.F;
+            syncPublicCursorImage();
             recheckEnteredOutputs();
             updateCursorBackend();
             damageIfSoftware();
@@ -298,6 +329,7 @@ void CPointerManager::setCursorSurface(SP<Desktop::View::CWLSurface> surf, const
 
     m_currentCursorImage.hotspot = hotspot;
 
+    syncPublicCursorImage();
     recheckEnteredOutputs();
     updateCursorBackend();
     damageIfSoftware();
@@ -373,6 +405,8 @@ void CPointerManager::resetCursorImage(bool apply) {
 
     if (!apply)
         return;
+
+    syncPublicCursorImage();
 
     for (auto const& ms : m_monitorStates) {
         if (!ms->monitor || !ms->monitor->m_enabled || !ms->monitor->m_dpmsStatus) {
@@ -732,8 +766,9 @@ SP<Aquamarine::IBuffer> CPointerManager::renderHWCursorBuffer(SP<CPointerManager
 }
 
 void CPointerManager::renderSoftwareCursorsFor(Render::CRenderContext& ctx, PHLMONITOR pMonitor, const Time::steady_tp& now, CRegion& damage, std::optional<Vector2D> overridePos,
-                                               bool screencopy, bool forceRender) {
-    if (!hasCursor())
+                                               bool screencopy, bool forceRender, bool usePublicImage) {
+    const bool USE_PUBLIC = usePublicImage && m_hasPublicCursorImage;
+    if (!USE_PUBLIC && !hasCursor())
         return;
 
     auto state = stateFor(pMonitor);
@@ -750,13 +785,13 @@ void CPointerManager::renderSoftwareCursorsFor(Render::CRenderContext& ctx, PHLM
     if (screencopy && !forceRender && (state->hardwareFailed || state->softwareLocks != 0))
         return;
 
-    auto& image = cursorImageForMonitor(pMonitor);
+    auto& image = USE_PUBLIC ? publicCursorImageForMonitor(pMonitor) : cursorImageForMonitor(pMonitor);
     auto  box   = overridePos ? image.logicalBox(*overridePos) : state->box.copy();
 
     if (box.intersection(CBox{{}, {pMonitor->m_size}}).empty())
         return;
 
-    auto texture = cursorTextureForImage(image);
+    auto texture = USE_PUBLIC ? publicCursorTextureForImage(image) : cursorTextureForImage(image);
     if (!texture)
         return;
 
@@ -778,7 +813,7 @@ void CPointerManager::renderSoftwareCursorsFor(Render::CRenderContext& ctx, PHLM
         state->swRenderedBox = logicalBox;
     }
 
-    if (m_currentCursorImage.surface)
+    if (!USE_PUBLIC && m_currentCursorImage.surface)
         m_currentCursorImage.surface->resource()->frame(now);
 }
 
@@ -1066,6 +1101,30 @@ SP<Render::ITexture> CPointerManager::cursorTextureForImage(SCursorImageData& im
     return m_currentCursorImage.surface ? m_currentCursorImage.surface->resource()->m_current.texture : nullptr;
 }
 
+CPointerManager::SCursorImageData& CPointerManager::publicCursorImageForMonitor(PHLMONITOR pMonitor) {
+    const auto IMAGE = std::ranges::find_if(m_publicCursorImages, [pMonitor](const auto& image) { return image.scale == sc<float>(pMonitor->m_scale); });
+    return IMAGE == m_publicCursorImages.end() ? m_publicCursorImage : *IMAGE;
+}
+
+SP<Render::ITexture> CPointerManager::publicCursorTextureForImage(SCursorImageData& image) {
+    if (image.pBuffer) {
+        if (!image.bufferTex)
+            image.bufferTex = g_pHyprRenderer->createTexture(image.pBuffer, true);
+        return image.bufferTex;
+    }
+
+    if (image.bufferTex)
+        return image.bufferTex;
+
+    const auto SURF = m_publicCursorSurface.lock();
+    return SURF ? SURF->resource()->m_current.texture : nullptr;
+}
+
+static wl_client* ignoredIdlePointerClient() {
+    const auto PRESERVED = g_pSeatManager ? g_pSeatManager->preservedPointerFocus() : nullptr;
+    return PRESERVED ? PRESERVED->client() : nullptr;
+}
+
 void CPointerManager::attachPointer(SP<IPointer> pointer) {
     if (!pointer)
         return;
@@ -1081,7 +1140,7 @@ void CPointerManager::attachPointer(SP<IPointer> pointer) {
     listener->motion  = pointer->m_pointerEvents.motion.listen([](const IPointer::SMotionEvent& event) {
         g_pInputManager->onMouseMoved(event);
 
-        PROTO::idle->onActivity();
+        PROTO::idle->onActivity(ignoredIdlePointerClient());
 
         if (!g_pCompositor->m_dpmsStateOn && *PMOUSEDPMS) // NOLINTNEXTLINE
             Config::Actions::dpms(Config::Actions::TOGGLE_ACTION_ENABLE, std::nullopt);
@@ -1090,7 +1149,7 @@ void CPointerManager::attachPointer(SP<IPointer> pointer) {
     listener->motionAbsolute = pointer->m_pointerEvents.motionAbsolute.listen([](const IPointer::SMotionAbsoluteEvent& event) {
         g_pInputManager->onMouseWarp(event);
 
-        PROTO::idle->onActivity();
+        PROTO::idle->onActivity(ignoredIdlePointerClient());
 
         if (!g_pCompositor->m_dpmsStateOn && *PMOUSEDPMS) // NOLINTNEXTLINE
             Config::Actions::dpms(Config::Actions::TOGGLE_ACTION_ENABLE, std::nullopt);
@@ -1098,19 +1157,19 @@ void CPointerManager::attachPointer(SP<IPointer> pointer) {
 
     listener->button = pointer->m_pointerEvents.button.listen([weak = WP<IPointer>(pointer)](const IPointer::SButtonEvent& event) {
         g_pInputManager->onMouseButton(event, weak.lock());
-        PROTO::idle->onActivity();
+        PROTO::idle->onActivity(ignoredIdlePointerClient());
     });
 
     listener->axis  = pointer->m_pointerEvents.axis.listen([weak = WP<IPointer>(pointer)](const IPointer::SAxisEvent& event) {
         g_pInputManager->onMouseWheel(event, weak.lock());
-        PROTO::idle->onActivity();
+        PROTO::idle->onActivity(ignoredIdlePointerClient());
     });
     listener->frame = pointer->m_pointerEvents.frame.listen([] { g_pInputManager->onPointerFrame(); });
 
     listener->swipeBegin = pointer->m_pointerEvents.swipeBegin.listen([](const IPointer::SSwipeBeginEvent& event) {
         g_pInputManager->onSwipeBegin(event);
 
-        PROTO::idle->onActivity();
+        PROTO::idle->onActivity(ignoredIdlePointerClient());
 
         if (!g_pCompositor->m_dpmsStateOn && *PMOUSEDPMS) // NOLINTNEXTLINE
             Config::Actions::dpms(Config::Actions::TOGGLE_ACTION_ENABLE, std::nullopt);
@@ -1118,18 +1177,18 @@ void CPointerManager::attachPointer(SP<IPointer> pointer) {
 
     listener->swipeEnd = pointer->m_pointerEvents.swipeEnd.listen([](const IPointer::SSwipeEndEvent& event) {
         g_pInputManager->onSwipeEnd(event);
-        PROTO::idle->onActivity();
+        PROTO::idle->onActivity(ignoredIdlePointerClient());
     });
 
     listener->swipeUpdate = pointer->m_pointerEvents.swipeUpdate.listen([](const IPointer::SSwipeUpdateEvent& event) {
         g_pInputManager->onSwipeUpdate(event);
-        PROTO::idle->onActivity();
+        PROTO::idle->onActivity(ignoredIdlePointerClient());
     });
 
     listener->pinchBegin = pointer->m_pointerEvents.pinchBegin.listen([](const IPointer::SPinchBeginEvent& event) {
         g_pInputManager->onPinchBegin(event);
 
-        PROTO::idle->onActivity();
+        PROTO::idle->onActivity(ignoredIdlePointerClient());
 
         if (!g_pCompositor->m_dpmsStateOn && *PMOUSEDPMS) // NOLINTNEXTLINE
             Config::Actions::dpms(Config::Actions::TOGGLE_ACTION_ENABLE, std::nullopt);
@@ -1138,23 +1197,23 @@ void CPointerManager::attachPointer(SP<IPointer> pointer) {
     listener->pinchEnd = pointer->m_pointerEvents.pinchEnd.listen([](const IPointer::SPinchEndEvent& event) {
         g_pInputManager->onPinchEnd(event);
 
-        PROTO::idle->onActivity();
+        PROTO::idle->onActivity(ignoredIdlePointerClient());
     });
 
     listener->pinchUpdate = pointer->m_pointerEvents.pinchUpdate.listen([](const IPointer::SPinchUpdateEvent& event) {
         g_pInputManager->onPinchUpdate(event);
 
-        PROTO::idle->onActivity();
+        PROTO::idle->onActivity(ignoredIdlePointerClient());
     });
 
     listener->holdBegin = pointer->m_pointerEvents.holdBegin.listen([](const IPointer::SHoldBeginEvent& event) {
         PROTO::pointerGestures->holdBegin(event.timeMs, event.fingers);
-        PROTO::idle->onActivity();
+        PROTO::idle->onActivity(ignoredIdlePointerClient());
     });
 
     listener->holdEnd = pointer->m_pointerEvents.holdEnd.listen([](const IPointer::SHoldEndEvent& event) {
         PROTO::pointerGestures->holdEnd(event.timeMs, event.cancelled);
-        PROTO::idle->onActivity();
+        PROTO::idle->onActivity(ignoredIdlePointerClient());
     });
 
     LOG(Log::DEBUG, "Attached pointer {} to global", pointer->m_hlName);
@@ -1176,7 +1235,7 @@ void CPointerManager::attachTouch(SP<ITouch> touch) {
     listener->down = touch->m_touchEvents.down.listen([](const ITouch::SDownEvent& event) {
         g_pInputManager->onTouchDown(event);
 
-        PROTO::idle->onActivity();
+        PROTO::idle->onActivity(ignoredIdlePointerClient());
 
         if (!g_pCompositor->m_dpmsStateOn && *PMOUSEDPMS) // NOLINTNEXTLINE
             Config::Actions::dpms(Config::Actions::TOGGLE_ACTION_ENABLE, std::nullopt);
@@ -1184,12 +1243,12 @@ void CPointerManager::attachTouch(SP<ITouch> touch) {
 
     listener->up = touch->m_touchEvents.up.listen([weak = WP<ITouch>(touch)](const ITouch::SUpEvent& event) {
         g_pInputManager->onTouchUp(event, weak.lock());
-        PROTO::idle->onActivity();
+        PROTO::idle->onActivity(ignoredIdlePointerClient());
     });
 
     listener->motion = touch->m_touchEvents.motion.listen([weak = WP<ITouch>(touch)](const ITouch::SMotionEvent& event) {
         g_pInputManager->onTouchMove(event, weak.lock());
-        PROTO::idle->onActivity();
+        PROTO::idle->onActivity(ignoredIdlePointerClient());
     });
 
     listener->cancel = touch->m_touchEvents.cancel.listen([weak = WP<ITouch>(touch)](const ITouch::SCancelEvent& event) { g_pInputManager->onTouchCancel(event, weak.lock()); });
@@ -1218,7 +1277,7 @@ void CPointerManager::attachTablet(SP<CTablet> tablet) {
         if (!event.tablet->m_enabled)
             return;
 
-        PROTO::idle->onActivity();
+        PROTO::idle->onActivity(ignoredIdlePointerClient());
 
         if (!g_pCompositor->m_dpmsStateOn && *PMOUSEDPMS) // NOLINTNEXTLINE
             Config::Actions::dpms(Config::Actions::TOGGLE_ACTION_ENABLE, std::nullopt);
@@ -1230,7 +1289,7 @@ void CPointerManager::attachTablet(SP<CTablet> tablet) {
         if (!event.tablet->m_enabled)
             return;
 
-        PROTO::idle->onActivity();
+        PROTO::idle->onActivity(ignoredIdlePointerClient());
     });
 
     listener->tip = tablet->m_tabletEvents.tip.listen([](const CTablet::STipEvent& event) {
@@ -1239,7 +1298,7 @@ void CPointerManager::attachTablet(SP<CTablet> tablet) {
         if (!event.tablet->m_enabled)
             return;
 
-        PROTO::idle->onActivity();
+        PROTO::idle->onActivity(ignoredIdlePointerClient());
 
         if (!g_pCompositor->m_dpmsStateOn && *PMOUSEDPMS) // NOLINTNEXTLINE
             Config::Actions::dpms(Config::Actions::TOGGLE_ACTION_ENABLE, std::nullopt);
@@ -1251,7 +1310,7 @@ void CPointerManager::attachTablet(SP<CTablet> tablet) {
         if (!event.tablet->m_enabled)
             return;
 
-        PROTO::idle->onActivity();
+        PROTO::idle->onActivity(ignoredIdlePointerClient());
     });
     // clang-format on
 

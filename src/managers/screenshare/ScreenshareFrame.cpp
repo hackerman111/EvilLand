@@ -6,6 +6,7 @@
 #include "../../Compositor.hpp"
 #include "../../render/Renderer.hpp"
 #include "../../render/OpenGL.hpp"
+#include "../../render/ScreenShare.hpp"
 #include "../../render/SceneResources.hpp"
 #include "../../render/scene/MonitorScene.hpp"
 #include "../../desktop/state/FadingOutState.hpp"
@@ -411,9 +412,11 @@ void CScreenshareFrame::renderMonitor(Render::CRenderContext& ctx) {
     }
 
     if (m_overlayCursor) {
-        CRegion  fakeDamage = {0, 0, m_bufferSize.x, m_bufferSize.y};
-        Vector2D cursorPos  = Pointer::mgr()->untransformedPosition() - PMONITOR->m_position - m_session->m_captureBox.pos() / PMONITOR->m_scale;
-        Pointer::mgr()->renderSoftwareCursorsFor(ctx, PMONITOR, Time::steadyNow(), fakeDamage, cursorPos, true);
+        const bool     HIDDEN_POINTER = Render::surfaceHiddenFromScreenShare(g_pSeatManager->m_state.pointerFocus.lock());
+        const Vector2D GLOBAL_POS     = HIDDEN_POINTER ? Pointer::mgr()->publicPointerPosition() : Pointer::mgr()->untransformedPosition();
+        CRegion        fakeDamage     = {0, 0, m_bufferSize.x, m_bufferSize.y};
+        Vector2D       cursorPos      = GLOBAL_POS - PMONITOR->m_position - m_session->m_captureBox.pos() / PMONITOR->m_scale;
+        Pointer::mgr()->renderSoftwareCursorsFor(ctx, PMONITOR, Time::steadyNow(), fakeDamage, cursorPos, true, m_useFilteredMonitor, HIDDEN_POINTER);
     }
 }
 
@@ -439,7 +442,10 @@ void CScreenshareFrame::renderWindow(Render::CRenderContext& ctx) {
     if (!m_overlayCursor)
         return;
 
-    auto pointerSurfaceResource = g_pSeatManager->m_state.pointerFocus.lock();
+    auto       pointerSurfaceResource = g_pSeatManager->m_state.pointerFocus.lock();
+    const bool HIDDEN_POINTER         = Render::surfaceHiddenFromScreenShare(pointerSurfaceResource);
+    if (HIDDEN_POINTER)
+        pointerSurfaceResource = g_pSeatManager->preservedPointerFocus();
 
     if (!pointerSurfaceResource)
         return;
@@ -455,9 +461,10 @@ void CScreenshareFrame::renderWindow(Render::CRenderContext& ctx) {
     if (Desktop::focusState()->window() != m_session->m_window)
         return;
 
-    CRegion fakeDamage = {0, 0, INT16_MAX, INT16_MAX};
-    Pointer::mgr()->renderSoftwareCursorsFor(ctx, PMONITOR->m_self.lock(), NOW, fakeDamage,
-                                             Pointer::mgr()->untransformedPosition() - PWINDOW->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT), true, true);
+    const Vector2D GLOBAL_POS = HIDDEN_POINTER ? Pointer::mgr()->publicPointerPosition() : Pointer::mgr()->untransformedPosition();
+    CRegion        fakeDamage = {0, 0, INT16_MAX, INT16_MAX};
+    Pointer::mgr()->renderSoftwareCursorsFor(ctx, PMONITOR->m_self.lock(), NOW, fakeDamage, GLOBAL_POS - PWINDOW->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT), true,
+                                             true, HIDDEN_POINTER);
 }
 
 void CScreenshareFrame::render(Render::CRenderContext& ctx) {

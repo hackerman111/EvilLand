@@ -27,6 +27,8 @@
 #include "../../../config/ConfigValue.hpp"
 #include "../../../config/shared/monitor/MonitorRuleManager.hpp"
 #include "../../../protocols/IdleNotify.hpp"
+#include "../../../protocols/ForeignToplevel.hpp"
+#include "../../../protocols/ForeignToplevelWlr.hpp"
 #include "../../../protocols/GlobalShortcuts.hpp"
 #include "../../../protocols/InputCapture.hpp"
 #include "../../../event/EventBus.hpp"
@@ -962,6 +964,13 @@ ActionResult Actions::setProp(const std::string& PROP, const std::string& VAL, s
     Desktop::globalWindowController()->updateAllWindowsDecorations();
 
     Desktop::focusState()->refreshPreservedFocus();
+
+    if (PROP == "hide_from_screen_share") {
+        if (PROTO::foreignToplevel)
+            PROTO::foreignToplevel->updateWindow(PWINDOW);
+        if (PROTO::foreignToplevelWlr)
+            PROTO::foreignToplevelWlr->updateWindow(PWINDOW);
+    }
 
     if (PROP == "no_vrr")
         Config::monitorRuleMgr()->ensureVRR();

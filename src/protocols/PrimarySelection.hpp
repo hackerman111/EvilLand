@@ -17,6 +17,7 @@ class CPrimarySelectionOffer {
     CPrimarySelectionOffer(SP<CZwpPrimarySelectionOfferV1> resource_, SP<IDataSource> source_);
 
     bool            good();
+    wl_client*      client();
     void            sendData();
 
     bool            m_dead = false;
@@ -67,6 +68,9 @@ class CPrimarySelectionDevice {
   private:
     SP<CZwpPrimarySelectionDeviceV1> m_resource;
     wl_client*                       m_client = nullptr;
+    WP<IDataSource>                  m_lastSentSelection;
+    WP<CPrimarySelectionOffer>       m_lastSentOffer;
+    bool                             m_hasSentSelection = false;
 
     friend class CPrimarySelectionProtocol;
 };

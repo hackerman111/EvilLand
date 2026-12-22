@@ -38,7 +38,7 @@ class CIdleNotifyProtocol : public IWaylandProtocol {
 
     virtual void bindManager(wl_client* client, void* data, uint32_t ver, uint32_t id);
 
-    void         onActivity();
+    void         onActivity(wl_client* ignoredClient = nullptr);
     void         setInhibit(bool inhibited);
     void         setTimers(uint32_t elapsedMs);
 

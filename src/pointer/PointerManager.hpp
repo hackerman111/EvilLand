@@ -65,7 +65,11 @@ namespace Pointer {
         bool hasVisibleHWCursor(PHLMONITOR pMonitor);
 
         void renderSoftwareCursorsFor(Render::CRenderContext& ctx, PHLMONITOR pMonitor, const Time::steady_tp& now, CRegion& damage /* logical */,
-                                      std::optional<Vector2D> overridePos = {} /* monitor-local */, bool screencopy = false, bool forceRender = false);
+                                      std::optional<Vector2D> overridePos = {} /* monitor-local */, bool screencopy = false, bool forceRender = false, bool usePublicImage = false);
+
+        void syncPublicPointerPosition();
+        Vector2D publicPointerPosition() const;
+        void     setPublicCursorUpdatesBlocked(bool blocked);
 
         // this is needed e.g. during screensharing where
         // the software cursors aren't locked during the cursor move, but they
@@ -139,6 +143,9 @@ namespace Pointer {
         Vector2D             transformedHotspot(PHLMONITOR pMonitor);
         SCursorImageData&    cursorImageForMonitor(PHLMONITOR pMonitor);
         SP<Render::ITexture> cursorTextureForImage(SCursorImageData& image);
+        void                 syncPublicCursorImage();
+        SCursorImageData&    publicCursorImageForMonitor(PHLMONITOR pMonitor);
+        SP<Render::ITexture> publicCursorTextureForImage(SCursorImageData& image);
 
         struct SPointerListener {
             CHyprSignalListener destroy;
@@ -194,7 +201,15 @@ namespace Pointer {
         // The representative lives only in m_currentCursorImage, including its texture cache.
         std::vector<SCursorImageData> m_cursorImages;
 
-        Vector2D                      m_pointerPos = {0, 0};
+        SCursorImageData              m_publicCursorImage;
+        WP<Desktop::View::CWLSurface> m_publicCursorSurface;
+        std::vector<SCursorImageData> m_publicCursorImages;
+        bool                          m_hasPublicCursorImage = false;
+
+        Vector2D                      m_pointerPos               = {0, 0};
+        Vector2D                      m_publicPointerPos         = {0, 0};
+        bool                          m_hasPublicPointerPos      = false;
+        bool                          m_blockPublicCursorUpdates = false;
 
         struct SMonitorPointerState {
             SMonitorPointerState(const PHLMONITOR& m) : monitor(m) {}

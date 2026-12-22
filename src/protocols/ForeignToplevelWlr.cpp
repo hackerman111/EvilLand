@@ -213,6 +213,16 @@ void CForeignToplevelWlrManager::onMap(PHLWINDOW pWindow) {
     if UNLIKELY (m_finished)
         return;
 
+    const auto OLDHANDLE = handleForWindow(pWindow);
+    if (OLDHANDLE) {
+        if (!OLDHANDLE->m_closed) {
+            OLDHANDLE->m_resource->sendClosed();
+            OLDHANDLE->m_resource->sendDone();
+        }
+
+        std::erase_if(m_handles, [&](const auto& other) { return other.get() == OLDHANDLE.get(); });
+    }
+
     const auto NEWHANDLE = PROTO::foreignToplevelWlr->m_handles.emplace_back(
         makeShared<CForeignToplevelHandleWlr>(makeShared<CZwlrForeignToplevelHandleV1>(m_resource->client(), m_resource->version(), 0), pWindow));
 
@@ -270,7 +280,7 @@ void CForeignToplevelWlrManager::onUnmap(PHLWINDOW pWindow) {
         return;
 
     const auto H = handleForWindow(pWindow);
-    if UNLIKELY (!H)
+    if UNLIKELY (!H || H->m_closed)
         return;
 
     H->m_resource->sendClosed();
@@ -326,19 +336,9 @@ bool CForeignToplevelWlrManager::good() {
 }
 
 CForeignToplevelWlrProtocol::CForeignToplevelWlrProtocol(const wl_interface* iface, const int& ver, const std::string& name) : IWaylandProtocol(iface, ver, name) {
-    static auto P = Event::bus()->m_events.window.open.listen([this](PHLWINDOW window) {
-        if (!windowValidForForeign(window))
-            return;
-
-        for (auto const& m : m_managers) {
-            m->onMap(window);
-        }
-    });
+    static auto P = Event::bus()->m_events.window.open.listen([this](PHLWINDOW window) { updateWindow(window); });
 
     static auto P1 = Event::bus()->m_events.window.close.listen([this](PHLWINDOW window) {
-        if (!windowValidForForeign(window))
-            return;
-
         for (auto const& m : m_managers) {
             m->onUnmap(window);
         }
@@ -379,6 +379,22 @@ CForeignToplevelWlrProtocol::CForeignToplevelWlrProtocol(const wl_interface* ifa
             m->onFullscreen(window);
         }
     });
+
+    static auto P6 = Event::bus()->m_events.window.updateRules.listen([this](PHLWINDOW window) { updateWindow(window); });
+}
+
+void CForeignToplevelWlrProtocol::updateWindow(PHLWINDOW pWindow) {
+    if (!pWindow)
+        return;
+
+    const bool VALID = windowValidForForeign(pWindow);
+    for (auto const& m : m_managers) {
+        const auto H = m->handleForWindow(pWindow);
+        if (!VALID && H && !H->m_closed)
+            m->onUnmap(pWindow);
+        else if (VALID && (!H || H->m_closed))
+            m->onMap(pWindow);
+    }
 }
 
 void CForeignToplevelWlrProtocol::bindManager(wl_client* client, void* data, uint32_t ver, uint32_t id) {
@@ -406,5 +422,5 @@ PHLWINDOW CForeignToplevelWlrProtocol::windowFromHandleResource(wl_resource* res
 }
 
 bool CForeignToplevelWlrProtocol::windowValidForForeign(PHLWINDOW pWindow) {
-    return validMapped(pWindow) && !pWindow->backend().traits().overrideRedirect;
+    return validMapped(pWindow) && !pWindow->backend().traits().overrideRedirect && !pWindow->m_ruleApplicator->hideFromScreenShare().valueOrDefault();
 }

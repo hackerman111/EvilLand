@@ -14,6 +14,7 @@
 #include "../../output/Monitor.hpp"
 #include "../../render/Renderer.hpp"
 #include "../../render/ScreenShare.hpp"
+#include "../../desktop/state/FocusState.hpp"
 #include "../../xwayland/Dnd.hpp"
 #include "../../event/EventBus.hpp"
 using namespace Hyprutils::OS;
@@ -87,6 +88,10 @@ CWLDataOfferResource::~CWLDataOfferResource() {
 
 bool CWLDataOfferResource::good() {
     return m_resource->resource();
+}
+
+wl_client* CWLDataOfferResource::client() {
+    return m_resource ? m_resource->client() : nullptr;
 }
 
 void CWLDataOfferResource::sendData() {
@@ -441,6 +446,11 @@ SP<IDataDevice> CWLDataDeviceProtocol::dataDeviceForClient(wl_client* c) {
 
 void CWLDataDeviceProtocol::sendSelectionToDevice(SP<IDataDevice> dev, SP<IDataSource> sel) {
     if (!sel) {
+        if (const auto WL = dev->getWayland(); WL) {
+            WL->m_hasSentSelection = true;
+            WL->m_lastSentSelection.reset();
+            WL->m_lastSentOffer.reset();
+        }
         dev->sendSelection(nullptr);
         return;
     }
@@ -454,9 +464,12 @@ void CWLDataDeviceProtocol::sendSelectionToDevice(SP<IDataDevice> dev, SP<IDataS
             m_offers.pop_back();
             return;
         }
-        OFFER->m_source = sel;
-        OFFER->m_self   = OFFER;
-        offer           = OFFER;
+        OFFER->m_source         = sel;
+        OFFER->m_self           = OFFER;
+        offer                   = OFFER;
+        WL->m_hasSentSelection  = true;
+        WL->m_lastSentSelection = sel;
+        WL->m_lastSentOffer     = OFFER;
     }
 #ifndef NO_XWAYLAND
     else if (const auto X11 = dev->getX11(); X11)
@@ -486,6 +499,12 @@ void CWLDataDeviceProtocol::setSelection(SP<IDataSource> source) {
         if (o->m_source && o->m_source->hasDnd())
             continue;
         o->m_dead = true;
+    }
+
+    for (auto const& d : m_devices) {
+        d->m_hasSentSelection = false;
+        d->m_lastSentSelection.reset();
+        d->m_lastSentOffer.reset();
     }
 
     if (!source) {
@@ -532,14 +551,43 @@ void CWLDataDeviceProtocol::updateSelection() {
         return;
     }
 
-    sendSelectionToDevice(DESTDEVICE, g_pSeatManager->m_selection.currentSelection.lock());
+    const auto CURRENT_SEL = g_pSeatManager->m_selection.currentSelection.lock();
+    if (const auto WL = DESTDEVICE->getWayland(); WL && WL->m_hasSentSelection) {
+        if (!CURRENT_SEL && WL->m_lastSentSelection.expired() && WL->m_lastSentOffer.expired())
+            return;
+
+        const auto LAST_OFFER = WL->m_lastSentOffer.lock();
+        if (CURRENT_SEL && LAST_OFFER && !LAST_OFFER->m_dead && WL->m_lastSentSelection.lock() == CURRENT_SEL)
+            return;
+    }
+
+    sendSelectionToDevice(DESTDEVICE, CURRENT_SEL);
 }
 
 void CWLDataDeviceProtocol::onKeyboardFocus() {
+    const auto PRESERVED     = Desktop::focusState()->preservedSurface();
+    const auto PRESERVED_CLI = PRESERVED ? PRESERVED->client() : nullptr;
+    const auto FOCUSED_CLI   = g_pSeatManager->m_state.keyboardFocusResource ? g_pSeatManager->m_state.keyboardFocusResource->client() : nullptr;
+    const auto CURRENT_SEL   = g_pSeatManager->m_selection.currentSelection.lock();
+
     for (auto const& o : m_offers) {
         if (o->m_source && o->m_source->hasDnd())
             continue;
+        if (PRESERVED_CLI && o->client() == PRESERVED_CLI)
+            continue;
+        if (FOCUSED_CLI && o->client() == FOCUSED_CLI && o->m_source.lock() == CURRENT_SEL)
+            continue;
         o->m_dead = true;
+    }
+
+    for (auto const& d : m_devices) {
+        if (PRESERVED_CLI && d->client() == PRESERVED_CLI)
+            continue;
+        if (FOCUSED_CLI && d->client() == FOCUSED_CLI)
+            continue;
+        d->m_hasSentSelection = false;
+        d->m_lastSentSelection.reset();
+        d->m_lastSentOffer.reset();
     }
 
     updateSelection();

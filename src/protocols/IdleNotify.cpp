@@ -109,8 +109,10 @@ void CIdleNotifyProtocol::onGetNotification(CExtIdleNotifierV1* pMgr, uint32_t i
     }
 }
 
-void CIdleNotifyProtocol::onActivity() {
+void CIdleNotifyProtocol::onActivity(wl_client* ignoredClient) {
     for (auto const& n : m_notifications) {
+        if (ignoredClient && n->m_resource && n->m_resource->client() == ignoredClient)
+            continue;
         n->update();
     }
 }

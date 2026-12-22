@@ -46,6 +46,7 @@ class CInputMethodRelay {
     std::vector<UP<CInputPopup>> m_inputMethodPopups;
 
     WP<CWLSurfaceResource>       m_lastKbFocus;
+    WP<CWLSurfaceResource>       m_lastPreservedKbFocus;
 
     struct {
         CHyprSignalListener newTIV3;

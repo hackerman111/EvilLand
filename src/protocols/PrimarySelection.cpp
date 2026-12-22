@@ -1,6 +1,7 @@
 #include "PrimarySelection.hpp"
 #include <algorithm>
 #include "../managers/SeatManager.hpp"
+#include "core/Compositor.hpp"
 #include "core/Seat.hpp"
 #include "../config/ConfigValue.hpp"
 using namespace Hyprutils::OS;
@@ -32,6 +33,10 @@ CPrimarySelectionOffer::CPrimarySelectionOffer(SP<CZwpPrimarySelectionOfferV1> r
 
 bool CPrimarySelectionOffer::good() {
     return m_resource->resource();
+}
+
+wl_client* CPrimarySelectionOffer::client() {
+    return m_resource ? m_resource->client() : nullptr;
 }
 
 void CPrimarySelectionOffer::sendData() {
@@ -249,6 +254,9 @@ void CPrimarySelectionProtocol::destroyResource(CPrimarySelectionOffer* resource
 
 void CPrimarySelectionProtocol::sendSelectionToDevice(SP<CPrimarySelectionDevice> dev, SP<IDataSource> sel) {
     if (!sel) {
+        dev->m_hasSentSelection = true;
+        dev->m_lastSentSelection.reset();
+        dev->m_lastSentOffer.reset();
         dev->sendSelection(nullptr);
         return;
     }
@@ -264,6 +272,10 @@ void CPrimarySelectionProtocol::sendSelectionToDevice(SP<CPrimarySelectionDevice
 
     LOG(Log::DEBUG, "New offer {:x} for data source {:x}", (uintptr_t)OFFER.get(), (uintptr_t)sel.get());
 
+    dev->m_hasSentSelection  = true;
+    dev->m_lastSentSelection = sel;
+    dev->m_lastSentOffer     = OFFER;
+
     dev->sendDataOffer(OFFER);
     OFFER->sendData();
     dev->sendSelection(OFFER);
@@ -274,6 +286,12 @@ void CPrimarySelectionProtocol::setSelection(SP<IDataSource> source) {
         if (o->m_source && o->m_source->hasDnd())
             continue;
         o->m_dead = true;
+    }
+
+    for (auto const& d : m_devices) {
+        d->m_hasSentSelection = false;
+        d->m_lastSentSelection.reset();
+        d->m_lastSentOffer.reset();
     }
 
     if (!source) {
@@ -317,12 +335,37 @@ void CPrimarySelectionProtocol::updateSelection() {
         return;
     }
 
-    sendSelectionToDevice(DESTDEVICE, g_pSeatManager->m_selection.currentPrimarySelection.lock());
+    if (DESTDEVICE->m_hasSentSelection) {
+        const auto LAST_OFFER = DESTDEVICE->m_lastSentOffer.lock();
+        if (LAST_OFFER && !LAST_OFFER->m_dead && DESTDEVICE->m_lastSentSelection.lock() == selection)
+            return;
+    }
+
+    sendSelectionToDevice(DESTDEVICE, selection);
 }
 
 void CPrimarySelectionProtocol::onPointerFocus() {
+    const auto PRESERVED     = g_pSeatManager->preservedPointerFocus();
+    const auto PRESERVED_CLI = PRESERVED ? PRESERVED->client() : nullptr;
+    const auto FOCUSED_CLI   = g_pSeatManager->m_state.pointerFocusResource ? g_pSeatManager->m_state.pointerFocusResource->client() : nullptr;
+    const auto CURRENT_SEL   = g_pSeatManager->m_selection.currentPrimarySelection.lock();
+
     for (auto const& o : m_offers) {
+        if (PRESERVED_CLI && o->client() == PRESERVED_CLI)
+            continue;
+        if (FOCUSED_CLI && o->client() == FOCUSED_CLI && o->m_source.lock() == CURRENT_SEL)
+            continue;
         o->m_dead = true;
+    }
+
+    for (auto const& d : m_devices) {
+        if (PRESERVED_CLI && d->client() == PRESERVED_CLI)
+            continue;
+        if (FOCUSED_CLI && d->client() == FOCUSED_CLI)
+            continue;
+        d->m_hasSentSelection = false;
+        d->m_lastSentSelection.reset();
+        d->m_lastSentOffer.reset();
     }
 
     updateSelection();
